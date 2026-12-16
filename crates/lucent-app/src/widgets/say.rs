@@ -594,7 +594,7 @@ fn web(q: &str, fr: bool) -> Option<Say> {
     if what.is_empty() {
         return None;
     }
-    let (site, url) = if tube { ("YouTube", "https://www.youtube.com/results?search_query=") } else { (if fr { "le web" } else { "the web" }, "https://www.bing.com/search?q=") };
+    let (site, url) = if tube { ("YouTube", "https://www.youtube.com/results?search_query=") } else { (if fr { "le web" } else { "the web" }, "https://www.google.com/search?q=") };
     let title = if fr { format!("Chercher « {what} » sur {site}") } else { format!("Search {site} for {what}") };
     Some(Say { title, act: Act::Open(format!("{url}{}", super::search::encode(&what))), confirm: false })
 }

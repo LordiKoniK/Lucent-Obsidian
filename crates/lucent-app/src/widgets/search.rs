@@ -206,7 +206,7 @@ impl Search {
             Item::File { path, is_dir: true, .. } => ui.act(Act::OpenPath(path.clone())),
             Item::File { path, .. } => ui.act(Act::Open(path.clone())),
             Item::Url(u) => ui.act(Act::Open(if u.starts_with("http://") || u.starts_with("https://") { u.clone() } else { format!("https://{u}") })),
-            Item::Web(q) => ui.act(Act::Open(format!("https://www.bing.com/search?q={}", encode(q)))),
+            Item::Web(q) => ui.act(Act::Open(format!("https://www.google.com/search?q={}", encode(q)))),
         }
         true
     }

@@ -411,9 +411,10 @@ pub struct Dock {
     leaving: Option<(usize, String)>,
     /// A floating widget card being carried near this bar (CSS px in this window), for the liquid reach.
     pub lure: Option<[f32; 4]>,
-    /// Lucent's Start menu pins (launch paths), for the Â« Ã‰pingler au menu DÃ©marrer Â» choice.
+    /// Lucent's Start menu pins (launch paths), for the « Épingler au menu Démarrer » choice. They are independent
+    /// of the dock's pinned apps (`app.pinned_path` / `apps_enum::pins()`).
     pub start_pins: Vec<String>,
-    start_list: Option<Vec<serde_json::Value>>,
+    start_list: Vec<serde_json::Value>,
     /// The window's distance from its edge as main.rs last placed it (CSS px, toward the screen centre).
     pub placed: f32,
     /// A second command an action asked for (Â« Ã‰pingler au dock et au menu DÃ©marrer Â»).
@@ -562,7 +563,7 @@ impl Dock {
             leaving: None,
             lure: None,
             start_pins: Vec::new(),
-            start_list: None,
+            start_list: Vec::new(),
             placed: 0.0,
             pending_cmd: None,
             pending_acts: Vec::new(),
@@ -1157,24 +1158,15 @@ impl Dock {
         keys.into_iter().filter(|k| self.icons.should_load(k)).collect()
     }
 
-    /// The Start menu's Â« Pinned Â» grid: Lucent's own Start pins once the user chose any (`kv.start_pins`), else the
-    /// dock pins in dock order (as before the choice existed).
+    /// The Start menu's « Pinned » grid: the independent Start pins (`kv.start_pins`), never the dock's pinned apps.
     fn publish_start_pins(&mut self) {
-        let pins: Vec<serde_json::Value> = match &self.start_list {
-            Some(list) => list.clone(),
-            None => self.apps.iter().filter_map(|a| a.pinned_path.as_ref().map(|p| serde_json::json!({ "name": a.name, "path": p, "iconKey": a.icon_key }))).collect(),
-        };
+        let pins = self.start_list.clone();
         self.start_pins = pins.iter().filter_map(|p| p.get("path").and_then(|v| v.as_str()).map(str::to_string)).collect();
-        self.widgets.data.apply("dock:pins", serde_json::Value::Array(pins));
+        self.widgets.data.apply("start:pins", serde_json::Value::Array(pins));
     }
 
-    /// The Start grid as it is now (to start Lucent's own list from it).
-    pub fn start_pin_values(&self) -> Vec<serde_json::Value> {
-        self.widgets.data.get("dock:pins").as_array().cloned().unwrap_or_default()
-    }
-
-    /// Lucent's own Start pins changed (None: follow the dock pins).
-    pub fn set_start_list(&mut self, list: Option<Vec<serde_json::Value>>) {
+    /// Lucent's own Start pins changed (independent of the dock pins).
+    pub fn set_start_list(&mut self, list: Vec<serde_json::Value>) {
         self.start_list = list;
         self.publish_start_pins();
     }
@@ -2560,8 +2552,8 @@ impl Dock {
         self.widgets.toggle_menu()
     }
 
-    /// Alt+Space / `winKeySearch`: open the bar's Search widget (its flyout takes the keyboard), or the Start menu,
-    /// which carries its own search field, when the bar has no Search widget.
+    /// Alt+Win: open the bar's Search widget (its flyout takes the keyboard), or the Start menu, which carries its own
+    /// search field, when the bar has no Search widget.
     pub fn open_search(&mut self) -> bool {
         self.close_preview();
         self.menu = None;
@@ -3092,6 +3084,27 @@ mod tests {
     }
 
     #[test]
+    fn start_pins_are_independent_of_the_dock_pins() {
+        let mut d = dock(Lang::En);
+        assert!(d.start_pins.is_empty(), "dock pins never seed the Start grid");
+        let start = vec![
+            serde_json::json!({ "name": "C", "path": "c.lnk", "iconKey": "c.exe" }),
+            serde_json::json!({ "name": "Other", "path": "other.lnk", "iconKey": "other.exe" }),
+        ];
+        d.set_start_list(start.clone());
+        assert_eq!(d.start_pins, ["c.lnk", "other.lnk"]);
+        assert_eq!(d.widgets.data.get("start:pins"), &serde_json::Value::Array(start));
+        // Changing the dock's pinned apps leaves the Start pins untouched.
+        d.set_apps(vec![app("a", &[])]);
+        assert_eq!(d.start_pins, ["c.lnk", "other.lnk"]);
+        // Emptying the Start pins keeps them empty, even while the dock still has pinned apps.
+        d.set_start_list(Vec::new());
+        d.set_apps(vec![app("a", &[]), app("b", &[])]);
+        assert!(d.start_pins.is_empty());
+        assert_eq!(d.widgets.data.get("start:pins"), &serde_json::Value::Array(Vec::new()));
+    }
+
+    #[test]
     fn win_number_maps_to_the_launch_switch_and_cycle_actions() {
         let mut d = dock(Lang::En);
         assert_eq!(d.win_num_command(0), Some(Command::Launch("a.lnk".into())));
@@ -3244,7 +3257,7 @@ mod tests {
         let mut d = dock(Lang::En);
         assert_eq!({ let p = centre(&d, "c"); click(&mut d, Button::Right, p) }, None);
         let menu = d.menu.clone().expect("open");
-        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::UnpinStart, Action::AppIcon, Action::Uninstall]);
+        assert_eq!(menu.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Action::NewWindow, Action::RunAsAdmin, Action::Close, Action::EndTask, Action::Unpin, Action::PinStart, Action::AppIcon, Action::Uninstall]);
         let row = menu.rows[2];
         assert_eq!(click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)), Some(Command::Close(vec![8, 9])));
         assert!(d.menu.is_none());

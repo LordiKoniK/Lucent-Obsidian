@@ -28,7 +28,7 @@ pub enum Event {
     Foreground,
     /// The PC woke from sleep: the bars are made again.
     Resumed,
-    /// Alt+Space (`searchHotkey`): open search on the screen under the cursor.
+    /// Alt+Space (`searchHotkey`): toggle the pinned apps list on the screen under the cursor.
     SearchHotkey,
 }
 

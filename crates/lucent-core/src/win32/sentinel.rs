@@ -5,7 +5,7 @@
 //! * WM_QUERYENDSESSION / WM_ENDSESSION (logoff / shutdown) -> restore taskbar
 //! * "TaskbarCreated" broadcast (Explorer restart) -> re-apply taskbar mode
 //! * EVENT_SYSTEM_FOREGROUND WinEvent hook -> last external foreground window
-//! * opt-in Alt+Space search hotkey (`searchHotkey`), registered and released on this thread
+//! * opt-in Alt+Space pinned-apps hotkey (`searchHotkey`), registered and released on this thread
 //! * the work-area appbars of « Réserver l'espace » (appbar.rs), which need a thread that pumps messages
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
@@ -58,7 +58,7 @@ pub enum SentinelEvent {
     /// The laptop panel's brightness changed outside Lucent (Fn keys, Windows' slider), in percent.
     BrightnessChanged(u32),
     ForegroundChanged(isize),
-    /// Alt+Space (`searchHotkey`): open Lucent search.
+    /// Alt+Space (`searchHotkey`): toggle Lucent's pinned apps list.
     SearchHotkey,
     /// Ctrl+Alt+Shift+B: snapshot Lucent's state, then open the bug report.
     BugReportHotkey,
@@ -109,7 +109,7 @@ pub fn search_hotkey_status() -> &'static str {
     }
 }
 
-/// Sentinel thread: (re-)register Alt+Space, or release it. NOREPEAT: holding the keys opens search once.
+/// Sentinel thread: (re-)register Alt+Space, or release it. NOREPEAT: holding the keys toggles the list once.
 fn apply_search_hotkey(hwnd: HWND, on: bool) {
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SEARCH_ID);

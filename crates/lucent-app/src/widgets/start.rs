@@ -242,7 +242,7 @@ struct StartMenu {
 
 fn pins(cx: &Cx) -> Vec<App> {
     cx.data
-        .get("dock:pins")
+        .get("start:pins")
         .as_array()
         .map_or(&[][..], Vec::as_slice)
         .iter()
@@ -255,14 +255,14 @@ const PIN_COLORS: [&str; 8] = ["#4f7cff", "#2bb39a", "#3fae5a", "#e0a030", "#e56
 
 /// A Start pin's saved tile colour (`color` in its pin entry), as `#rrggbb`.
 fn pin_color(cx: &Cx, target: &str) -> Option<String> {
-    let l = cx.data.get("dock:pins");
+    let l = cx.data.get("start:pins");
     let pin = l.as_array()?.iter().find(|p| text(p, "path").eq_ignore_ascii_case(target))?;
     let c = text(pin, "color");
     crate::ui::theme::hex(c).map(|_| c.to_string())
 }
 
 fn is_pinned(cx: &Cx, target: &str) -> bool {
-    cx.data.get("dock:pins").as_array().is_some_and(|l| l.iter().any(|p| text(p, "path").eq_ignore_ascii_case(target)))
+    cx.data.get("start:pins").as_array().is_some_and(|l| l.iter().any(|p| text(p, "path").eq_ignore_ascii_case(target)))
 }
 
 /// True for a target Explorer can show (`X:\…` or `\\?\…` paths), false for `shell:AppsFolder\…` ids and links.

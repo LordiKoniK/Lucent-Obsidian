@@ -182,7 +182,7 @@ pub const MAX_DRAG_OFFSET: f64 = 4000.0;
 pub const MAX_CUSTOM_CSS: usize = 32 * 1024;
 
 /// Current settings document revision.
-pub const SCHEMA: u32 = 11;
+pub const SCHEMA: u32 = 12;
 /// Start button width in tiles: 4 in Lucent, five times that here (edge drag or the slider).
 pub const MAX_START_WIDTH: f64 = 20.0;
 /// The bar height a drag of its end may reach (CSS px).
@@ -300,10 +300,8 @@ pub struct Settings {
     pub apps_max: u32,
     /// Percent per wheel notch over a dock app icon (that app's mixer volume): 1, 2 or 5.
     pub app_volume_step: u32,
-    /// A lone Windows key press opens Lucent search instead of Start (off by default).
-    pub win_key_search: bool,
-    /// A lone Windows key press opens Lucent's Start menu instead of Windows' (on by default, Windows Start stays one more press away; wins over search).
-    pub win_key_menu: bool,
+    /// Alt+Win opens Lucent search instead of Windows Start (on by default; the bare Windows key always stays Windows').
+    pub alt_win_search: bool,
     /// Alt+Tab opens Lucent's window switcher instead of Windows' (on by default).
     pub alt_tab: bool,
     /// Moving the mouse over the switcher selects the window under it (a click always works).
@@ -312,7 +310,7 @@ pub struct Settings {
     pub admin_keys: bool,
     /// Hidden icons kept on the bar: exe names without `.exe`, lower case.
     pub tray_pinned: Vec<String>,
-    /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
+    /// Alt+Space opens Lucent's pinned apps list (Windows also uses it for its window menu; PowerToys Run may own it).
     pub search_hotkey: bool,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
     /// work area so maximized windows stop above it (only while the dock does not auto-hide).
@@ -427,13 +425,12 @@ impl Default for Settings {
             app_order: Vec::new(),
             apps_max: 0,
             app_volume_step: 5,
-            win_key_search: false,
+            alt_win_search: true,
             alt_tab: true,
             alt_tab_hover: true,
             admin_keys: false,
             tray_pinned: Vec::new(),
-            win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
-            search_hotkey: false,
+            search_hotkey: true,
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,
             full_width: false,
@@ -721,7 +718,7 @@ mod tests {
     #[test]
     fn dock_offset_and_overlap_are_clamped_and_reserve_needs_a_dock_that_stays() {
         let d = Settings::default();
-        assert_eq!((d.dock_offset, d.window_overlap.as_str(), d.search_hotkey), (10.0, "float", false));
+        assert_eq!((d.dock_offset, d.window_overlap.as_str(), d.search_hotkey), (10.0, "float", true));
         let (s, _) = Settings::parse(r#"{"schema":8,"dockOffset":9999,"windowOverlap":"half","autoHideDock":false}"#);
         assert_eq!((s.dock_offset, s.window_overlap.as_str()), (4000.0, "float"));
         assert!(!s.reserves_space());
@@ -759,8 +756,8 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.language, "fr");
         assert_eq!(s.theme, "beige");
-        assert!(s.win_key_menu);
-        assert!(Settings::parse(r#"{"theme":"black"}"#).0.win_key_menu, "a WinGlass settings file without the key gets it on");
+        assert!(s.alt_win_search && s.search_hotkey);
+        assert!(Settings::parse(r#"{"theme":"black"}"#).0.alt_win_search, "an older settings file without the key gets Alt+Win search");
         assert_eq!(s.glass_frost_level, DEFAULT_FROST_LEVEL);
         assert!(s.launch_at_login);
         assert_eq!(s.taskbar_mode, "completely_hidden");
@@ -853,7 +850,7 @@ mod tests {
         let (s, _) = Settings::parse(r#"{"schema":5,"glassFrostLevel":0.45}"#);
         assert_eq!(s.glass_frost_level, 0.45);
         // A current document keeps its level (clamped) and theme.
-        let (s, changed) = Settings::parse(r#"{"schema":11,"theme":"rose","glassFrostLevel":3.0}"#);
+        let (s, changed) = Settings::parse(r#"{"schema":12,"theme":"rose","glassFrostLevel":3.0}"#);
         assert!(!changed);
         assert_eq!((s.theme.as_str(), s.glass_frost_level), ("rose", 1.0));
         // The removed Frost White theme loads as Frost.
@@ -892,5 +889,15 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"integrated"}"#).0.gpu_preference, "integrated");
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"discrete"}"#).0.gpu_preference, "discrete");
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"bogus"}"#).0.gpu_preference, "auto");
+    }
+
+    #[test]
+    fn revision_twelve_returns_the_bare_windows_key_to_windows() {
+        let (s, changed) = Settings::parse(r#"{"schema":11,"winKeyMenu":true,"winKeySearch":true,"searchHotkey":false}"#);
+        assert!(changed);
+        assert!(s.alt_win_search, "Alt+Win opens Lucent search");
+        assert!(!s.search_hotkey, "an explicit Alt+Space choice is kept");
+        let current = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!Settings::parse(&current).1, "a revision-12 document needs no migration");
     }
 }

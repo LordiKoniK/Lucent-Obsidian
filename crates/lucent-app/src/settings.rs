@@ -1002,26 +1002,11 @@ fn build() -> Table {
     );
     // shortcut: only the setting is saved here; writing the Run key needs the user's go-ahead and lands in Step 4b.
     b.row(K("settings.launchAtLogin"), None, toggle!(launch_at_login));
-    // One lone Win press cannot do both.
-    b.row(
-        K("settings.winKeyMenu"),
-        Some("settings.winKeyMenuHint"),
-        Ctl::Toggle(|s| s.win_key_menu, |s, v| {
-            s.win_key_menu = v;
-            s.win_key_search &= !v;
-        }),
-    );
-    b.row(
-        K("settings.winKeySearch"),
-        Some("settings.winKeySearchHint"),
-        Ctl::Toggle(|s| s.win_key_search, |s, v| {
-            s.win_key_search = v;
-            s.win_key_menu &= !v;
-        }),
-    );
+    // The bare Windows key always stays Windows'; Alt+Win opens Lucent search, Alt+Space the pinned apps.
+    b.row(K("settings.altWinSearch"), Some("settings.altWinSearchHint"), toggle!(alt_win_search));
     b.row(K("settings.altTab"), Some("settings.altTabHint"), toggle!(alt_tab));
     b.row(K("settings.altTabHover"), None, toggle!(alt_tab_hover)).show = |s| s.alt_tab;
-    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
+    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.alt_win_search || s.taskbar_mode == "completely_hidden";
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
 
     // ------------------------------------------------ Appearance
@@ -1312,8 +1297,8 @@ fn build() -> Table {
     b.sec(K("settings.testing"), None);
     b.row(K("settings.resetHistory"), Some("settings.resetHistoryHint"), Ctl::Actions(&[(K("common.reset"), Cmd::ResetHistory)]));
     b.sec(Native(Text::Shortcuts), None);
-    b.row(K("settings.winKeyMenu"), None, Ctl::Info(|_| "Win".into(), None));
     b.row(K("settings.searchHotkey"), None, Ctl::Info(|_| "Alt + Space".into(), None));
+    b.row(K("settings.altWinSearch"), None, Ctl::Info(|_| "Alt + Win".into(), None));
     b.row(K("settings.restoreNow"), Some("settings.restoreNowHint"), Ctl::Info(|_| "Ctrl + Alt + Shift + R".into(), None));
 
     // ------------------------------------------------ Advanced

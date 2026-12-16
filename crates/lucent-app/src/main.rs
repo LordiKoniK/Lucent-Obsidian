@@ -144,8 +144,8 @@ enum UserEvent {
     DragHover(isize, Option<(i32, i32)>, bool),
     /// Explorer items resolved off the UI thread, in drop order.
     PinsDropped(usize, Vec<apps_enum::Pin>),
-    /// A lone Windows key press the helper process took (its number, answered through `win_key::answered`).
-    WinKey(u64),
+    /// Alt+Win (the helper process took the combination): open search on the screen under the cursor.
+    WinSearch,
     /// Win+number while Windows' own taskbar is hidden: the dock app slot (0 = first, 9 = tenth).
     WinNum(u8),
     /// An Alt+Tab key, the windows when it opens the switcher, and when it came.
@@ -1009,8 +1009,8 @@ struct App {
     calendar_due: Option<Instant>,
     /// Settings › About « Install and restart »: the verified installer, started once the loop has ended.
     install: Option<std::path::PathBuf>,
-    /// Lucent's own Start menu pins (`kv.start_pins`); None until the user pins or unpins one there.
-    start_list: Option<Vec<serde_json::Value>>,
+    /// Lucent's own Start menu pins (`kv.start_pins`), independent of the dock's pinned apps.
+    start_list: Vec<serde_json::Value>,
     /// « Annuler la dernière action »: the bar as it was before each change, newest last (30 at most).
     history: Vec<Snapshot>,
     /// Restoring a snapshot: the changes it makes are not recorded.
@@ -1118,7 +1118,7 @@ fn own_body(shared: Body, own: &Settings) -> Body {
 struct Snapshot {
     settings: Settings,
     layout: Vec<widgets::Item>,
-    start_list: Option<Vec<serde_json::Value>>,
+    start_list: Vec<serde_json::Value>,
     pins: Vec<apps_enum::Pin>,
 }
 
@@ -1634,12 +1634,11 @@ impl App {
         Ok(())
     }
 
-    /// The keyboard helper for the keys Lucent takes over: the lone Win key (it gives the primary dock the keyboard),
-    /// Alt+Tab and, while Windows' own taskbar is hidden, Win+number.
+    /// The keyboard helper for the keys Lucent takes over: Alt+Win search, Alt+Tab and, while Windows' own taskbar
+    /// is completely hidden, Win+number. A bare Windows key always stays Windows' Start.
     fn sync_keys(&self) {
-        let win = self.settings.win_key_menu || self.settings.win_key_search;
         let win_num = self.taskbar.as_ref().is_some_and(|t| t.completely_hidden());
-        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), win, self.settings.alt_tab, self.settings.admin_keys, win_num);
+        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.alt_tab, self.settings.admin_keys, win_num, self.settings.alt_win_search);
     }
 
     /// Hidden, ready for the next Alt+Tab (a window and its renderer take too long to build on the key press).
@@ -1728,21 +1727,17 @@ impl App {
         self.apply_ambient();
     }
 
-    /// Alt+Space (`searchHotkey`): open search on the dock of the screen under the cursor (the primary dock when the
-    /// cursor's screen has no dock).
-    fn on_search_hotkey(&mut self) {
+    /// The bar on the screen under the cursor (the primary dock when that screen has no dock).
+    fn cursor_bar(&self) -> usize {
         let under = overlay::cursor().map(pinned::monitor_at);
-        let i = under.and_then(|m| self.bars.iter().position(|b| b.monitor_rect == m)).unwrap_or(0);
-        self.open_search_on(i);
+        under.and_then(|m| self.bars.iter().position(|b| b.monitor_rect == m)).unwrap_or(0)
     }
 
-    /// Open search on bar `i` — its Search widget's flyout, or the Start menu's search field when the bar has no
-    /// Search widget — and bring the bar forward for the keyboard.
-    fn open_search_on(&mut self, i: usize) {
+    /// Bring bar `i` forward for a keyboard-summoned popup, with its flyout focused once it draws.
+    fn reveal_bar(&mut self, i: usize) {
         let Some(bar) = self.bars.get_mut(i) else { return };
-        bar.dock.open_search();
         // At once, not on the watcher's next poll: a slid-away bar comes back, a bar hidden behind a fullscreen app
-        // shows over it until the search closes (`peek`).
+        // shows over it until the popup closes (`peek`).
         bar.auto_hidden = false;
         bar.dock.set_hidden(false);
         bar.peek = bar.full;
@@ -1751,6 +1746,39 @@ impl App {
         // Else it still believes the bar slid away, and never hides it again.
         self.watch.update(i, |d| d.revealed = true);
         bar.redraw();
+    }
+
+    /// Alt+Space (`searchHotkey`): toggle the Start menu (the pinned apps list) on the screen under the cursor.
+    fn on_pins_hotkey(&mut self) {
+        let i = self.cursor_bar();
+        let open: Vec<usize> = (0..self.bars.len()).filter(|&j| self.bars[j].dock.widgets.menu_open()).collect();
+        if open.is_empty() {
+            let Some(bar) = self.bars.get_mut(i) else { return };
+            bar.dock.toggle_start();
+            self.reveal_bar(i);
+            return;
+        }
+        for j in open {
+            let bar = &mut self.bars[j];
+            bar.dock.toggle_start();
+            bar.sync_hit(j, &self.watch);
+            bar.redraw();
+        }
+    }
+
+    /// Open search on bar `i` — its Search widget's flyout, or the Start menu's search field when the bar has no
+    /// Search widget — and bring the bar forward for the keyboard.
+    fn open_search_on(&mut self, i: usize) {
+        if let Some(bar) = self.bars.get_mut(i) {
+            bar.dock.open_search();
+        }
+        self.reveal_bar(i);
+    }
+
+    /// Alt+Win: open search on the dock of the screen under the cursor.
+    fn on_win_search(&mut self) {
+        let i = self.cursor_bar();
+        self.open_search_on(i);
     }
 
     /// Win+number while Windows' own taskbar is hidden: the app at that slot of the dock (the taskbar shortcut the
@@ -1766,39 +1794,6 @@ impl App {
             _ => 0,
         };
         self.command(i, Some(cmd), event_loop);
-    }
-
-    /// A lone Win press toggles Lucent's Start menu (press 1 opens, 2 closes, 3 opens); a lone press never opens
-    /// Windows' own Start (Tauri parity: the second press used to close ours and open native Start). With
-    /// `winKeySearch` (and not `winKeyMenu`) it opens search instead.
-    fn on_win_key(&mut self, press: u64) {
-        win_key::answered(press);
-        if self.settings.win_key_search && !self.settings.win_key_menu {
-            self.open_search_on(0);
-            return;
-        }
-        let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.widgets.menu_open()).collect();
-        if open.is_empty() {
-            let Some(bar) = self.bars.first_mut() else { return };
-            bar.dock.toggle_start();
-            // At once, not on the watcher's next poll: a slid-away bar comes back, a bar hidden behind a
-            // fullscreen app shows over it until the menu closes (`peek`).
-            bar.auto_hidden = false;
-            bar.dock.set_hidden(false);
-            bar.peek = bar.full;
-            bar.show();
-            bar.sync_hit(0, &self.watch);
-            // Else it still believes the bar slid away, and never hides it again.
-            self.watch.update(0, |d| d.revealed = true);
-            bar.redraw();
-            return;
-        }
-        for i in open {
-            let bar = &mut self.bars[i];
-            bar.dock.toggle_start();
-            bar.sync_hit(i, &self.watch);
-            bar.redraw();
-        }
     }
 
     /// Live glass <-> theme surface, or snapshot mode on / off, on the docks as they are (no new windows).
@@ -1975,16 +1970,16 @@ impl App {
                 return self.apply_settings(event_loop, new, true);
             }
             Command::PinStart { target, name, icon_key } => {
-                let mut list = self.start_list.clone().unwrap_or_else(|| self.bars.first().map_or(Vec::new(), |b| b.dock.start_pin_values()));
+                let mut list = self.start_list.clone();
                 if !list.iter().any(|p| p.get("path").and_then(|v| v.as_str()) == Some(target)) {
                     list.push(serde_json::json!({ "name": name, "path": target, "iconKey": icon_key }));
                 }
-                return self.set_start_list(Some(list));
+                return self.set_start_list(list);
             }
             Command::UnpinStart(target) => {
-                let mut list = self.start_list.clone().unwrap_or_else(|| self.bars.first().map_or(Vec::new(), |b| b.dock.start_pin_values()));
+                let mut list = self.start_list.clone();
                 list.retain(|p| p.get("path").and_then(|v| v.as_str()) != Some(target));
-                return self.set_start_list(Some(list));
+                return self.set_start_list(list);
             }
             Command::Activate(hwnd) => {
                 note_foreground(unsafe { GetCurrentProcessId() });
@@ -2013,9 +2008,9 @@ impl App {
         }
     }
 
-    /// A Start pin's tile colour ("" removes it). The first change turns the grid into Lucent's own list.
+    /// A Start pin's tile colour ("" removes it).
     fn set_start_pin_color(&mut self, target: &str, color: &str) {
-        let mut list = self.start_list.clone().unwrap_or_else(|| self.bars.first().map_or(Vec::new(), |b| b.dock.start_pin_values()));
+        let mut list = self.start_list.clone();
         let Some(pin) = list.iter_mut().find(|p| p.get("path").and_then(|v| v.as_str()).is_some_and(|p| p.eq_ignore_ascii_case(target))) else { return };
         let Some(obj) = pin.as_object_mut() else { return };
         if ui::theme::hex(color).is_some() {
@@ -2023,15 +2018,13 @@ impl App {
         } else {
             obj.remove("color");
         }
-        self.set_start_list(Some(list));
+        self.set_start_list(list);
     }
 
     /// Lucent's Start pins changed: saved, and every dock's Start menu shows them.
-    fn set_start_list(&mut self, list: Option<Vec<serde_json::Value>>) {
-        if let Some(l) = &list {
-            if let Err(e) = self.host.db().kv_set("start_pins", &serde_json::Value::Array(l.clone()).to_string()) {
-                eprintln!("lucent-obsidian: start pins: {e}");
-            }
+    fn set_start_list(&mut self, list: Vec<serde_json::Value>) {
+        if let Err(e) = self.host.db().kv_set("start_pins", &serde_json::Value::Array(list.clone()).to_string()) {
+            eprintln!("lucent-obsidian: start pins: {e}");
         }
         self.start_list = list;
         for bar in &mut self.bars {
@@ -2975,7 +2968,7 @@ impl App {
         if new.search_hotkey != old.search_hotkey {
             sentinel::set_search_hotkey(new.search_hotkey);
         }
-        if (new.win_key_menu, new.win_key_search, new.alt_tab) != (old.win_key_menu, old.win_key_search, old.alt_tab) {
+        if (new.alt_win_search, new.alt_tab) != (old.alt_win_search, old.alt_tab) {
             self.sync_keys();
             if !new.alt_tab {
                 self.switcher = None;
@@ -3132,7 +3125,7 @@ impl App {
             let db = self.host.db();
             let new = Settings::load(db);
             let items = widgets::layout(db.kv_get("layout").as_deref(), &[]);
-            let start: Option<Vec<serde_json::Value>> = db.kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
+            let start: Vec<serde_json::Value> = db.kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
             apps_enum::load_pins(db);
             self.apply_settings(event_loop, new, false);
             self.edit_bar = 0;
@@ -3512,7 +3505,7 @@ impl ApplicationHandler<UserEvent> for App {
                 switcher::note_foreground();
                 self.watch.poke();
             }
-            UserEvent::Shell(shell::Event::SearchHotkey) => self.on_search_hotkey(),
+            UserEvent::Shell(shell::Event::SearchHotkey) => self.on_pins_hotkey(),
             UserEvent::Watch(e) => self.on_watch(e, event_loop),
             UserEvent::Data(topic, v) if topic == "settings" => {
                 // A widget changed a setting (Focus, prayer bells, the Start picture), already saved. Only the keys
@@ -3671,7 +3664,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.sync_ambient();
                 }
             }
-            UserEvent::WinKey(press) => self.on_win_key(press),
+            UserEvent::WinSearch => self.on_win_search(),
             UserEvent::WinNum(slot) => self.on_win_num(slot, event_loop),
             UserEvent::AltTab(key, wins, at) => self.on_alt_tab(event_loop, key, wins, at),
             UserEvent::DragHover(hwnd, at, pinnable) => {
@@ -4269,6 +4262,22 @@ fn set_autostart(on: bool) {
     }
 }
 
+/// The Start menu's pinned apps (`kv.start_pins`). The dock pins (`kv.pinned_apps`) and Start pins are separate
+/// lists; an older install that never edited Start pins seeds them once from its dock pins, then the two diverge.
+fn load_start_pins(db: &Db) -> Vec<serde_json::Value> {
+    if let Some(list) = db.kv_get("start_pins").and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(&j).ok()) {
+        return list;
+    }
+    let seeded: Vec<serde_json::Value> = apps_enum::pins()
+        .into_iter()
+        .map(|p| serde_json::json!({ "name": p.name, "path": p.target, "iconKey": p.icon_key }))
+        .collect();
+    if let Ok(json) = serde_json::to_string(&seeded) {
+        let _ = db.kv_set("start_pins", &json);
+    }
+    seeded
+}
+
 fn main() {
     // The key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock. First of all: it may run as
     // administrator, where nothing below may touch the user's files.
@@ -4327,6 +4336,7 @@ fn main() {
         }
     };
     apps_enum::load_pins(&db);
+    let start_pins = load_start_pins(&db);
     let mut settings = Settings::load(&db);
     if let Some(theme) = &options.theme {
         settings.theme = theme.clone();
@@ -4368,8 +4378,8 @@ fn main() {
         let _ = hovers.lock().send_event(UserEvent::DragHover(hwnd, at, pinnable));
     }));
     let keys = Mutex::new(proxy.clone());
-    win_key::set_handler(move |press| {
-        let _ = keys.lock().send_event(UserEvent::WinKey(press));
+    win_key::set_handler(move || {
+        let _ = keys.lock().send_event(UserEvent::WinSearch);
     });
     let nums = Mutex::new(proxy.clone());
     win_key::set_win_num_handler(move |slot| {
@@ -4395,7 +4405,6 @@ fn main() {
     // Empty = closed (an unreadable layout would read as the default one, which has a media widget).
     let db_island = host.db().kv_get(KV_ISLAND).filter(|j| !j.trim().is_empty()).and_then(|j| widgets::layout(Some(&j), &[]).into_iter().find(|it| it.widget == "media"));
     let db_floats = host.db().kv_get("floating_pictures").map(|j| floating::parse(&j)).unwrap_or_default();
-    let db_start_pins: Option<Vec<serde_json::Value>> = host.db().kv_get("start_pins").and_then(|j| serde_json::from_str(&j).ok());
     let mut app = App {
         options,
         proxy,
@@ -4453,7 +4462,7 @@ fn main() {
         prayer_due: None,
         calendar_due: None,
         install: None,
-        start_list: db_start_pins.clone(),
+        start_list: start_pins,
         history: Vec::new(),
         undoing: false,
         floaters: Vec::new(),

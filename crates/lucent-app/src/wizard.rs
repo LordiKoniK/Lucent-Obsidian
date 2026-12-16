@@ -394,13 +394,9 @@ fn dock(ui: &mut Ui, r: [f32; 4], s: &mut Settings, lang: Lang) {
         ui.label_ltr(&format!("{} px", theme::size(id).height), 11.0, 400, b[0], w, y + 72.0, Align::Center, t.muted);
     }
     let y = y + 84.0 + 14.0;
-    let (h, flip) = switch_row(ui, r[0], y, r[2], tr(lang, "setup.fullscreen.label"), tr(lang, "setup.fullscreen.hint"), s.hide_on_fullscreen);
+    let (_, flip) = switch_row(ui, r[0], y, r[2], tr(lang, "setup.fullscreen.label"), tr(lang, "setup.fullscreen.hint"), s.hide_on_fullscreen);
     if let Some(v) = flip {
         s.hide_on_fullscreen = v;
-    }
-    if let (_, Some(v)) = switch_row(ui, r[0], y + h + 10.0, r[2], tr(lang, "settings.winKeyMenu"), tr(lang, "settings.winKeyMenuHint"), s.win_key_menu) {
-        s.win_key_menu = v;
-        s.win_key_search &= !v;
     }
 }
 
@@ -447,7 +443,7 @@ mod tests {
         keys.extend(THEMES.iter().map(|id| format!("theme.{id}.name")));
         keys.extend(SIZES.iter().map(|id| format!("size.{id}")));
         keys.extend(MOTIONS.iter().flat_map(|id| [format!("anim.{id}"), format!("anim.{id}.desc")]));
-        keys.extend(["setup.back", "setup.next", "setup.finish", "setup.lang.note", "setup.fullscreen.label", "setup.fullscreen.hint", "settings.winKeyMenu", "settings.winKeyMenuHint", "settings.taskbar", "settings.dockHeight", "setup.motion.toggle", "setup.motion.hint"].map(String::from));
+        keys.extend(["setup.back", "setup.next", "setup.finish", "setup.lang.note", "setup.fullscreen.label", "setup.fullscreen.hint", "settings.taskbar", "settings.dockHeight", "setup.motion.toggle", "setup.motion.hint"].map(String::from));
         for k in &keys {
             for l in LANGS {
                 assert!(ui_dyn(l, k).is_some_and(|v| !v.is_empty()), "{k} in {}", l.code());

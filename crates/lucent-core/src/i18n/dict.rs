@@ -197,7 +197,7 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("tray.unpin", "Remove from the bar", "Retirer de la barre"),
     ("settings.altTabHover", "Select a window by moving the mouse over it", "Sélectionner une fenêtre au survol de la souris"),
     ("settings.adminKeys", "Work over administrator apps", "Fonctionner par-dessus les applications administrateur"),
-    ("settings.adminKeysHint", "Alt+Tab and the Windows key keep opening Lucent while an app run as administrator is in front. Windows asks for permission once: a small helper is added to Program Files.", "Alt+Tab et la touche Windows continuent d'ouvrir Lucent quand une application lancée en administrateur est devant. Windows demande l'autorisation une fois : un petit assistant est ajouté dans Program Files."),
+    ("settings.adminKeysHint", "Alt+Tab, Alt+Win search and Win+Number keep working while an app run as administrator is in front. Windows asks for permission once: a small helper is added to Program Files.", "Alt+Tab, Alt+Win (recherche) et Win+Chiffre continuent de fonctionner quand une application lancée en administrateur est devant. Windows demande l'autorisation une fois : un petit assistant est ajouté dans Program Files."),
     ("settings.adminKeysFailed", "Permission was not given: nothing was changed", "Autorisation refusée : rien n'a été modifié"),
     ("devices.noLevel", "Doesn't share its battery level", "Ne communique pas sa batterie"),
     ("devices.emptyHint", "No connected device found. Bluetooth devices, Logitech wireless devices and Xbox controllers appear here once they are on.", "Aucun appareil connecté. Les appareils Bluetooth, les périphériques sans fil Logitech et les manettes Xbox apparaissent ici une fois allumés."),

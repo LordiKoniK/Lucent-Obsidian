@@ -1,28 +1,25 @@
-//! « La touche Windows ouvre le menu Lucent » (`winKeyMenu`) / « … la recherche » (`winKeySearch`): a
-//! `WH_KEYBOARD_LL` hook on its own thread turns every *lone* Windows key press-and-release into a toggle of Lucent's
-//! Start menu (or search) instead of Windows' Start (`winkey:press`; the menu wins when both are on). Press 1 opens
-//! it, press 2 closes it, press 3 opens it again: the dock flips its own open state, so a menu closed by a click
-//! outside or Esc is never out of step. Windows Start never opens from a lone press.
-//! The Win key press is held back until it is clear what it is for: released alone, Windows never saw it, so Start
-//! cannot open (masking the release behind another key, vk 0xE8 or Ctrl, did not stop the Windows 11 shell); any
-//! other key first (Win+E, Win+Shift+S…), and the held Win press is injected right there, inside the hook, before
-//! that key goes on, so every shortcut still works. Injected events (ours included) are never looked at.
-//! Start keeps working whenever the hook is absent or steps aside: setting off, no Start button / Search widget on
-//! the dock (the dock decides, `set_win_key_search`), app quit (unhooked at exit, and Windows drops LL hooks with
-//! the process), or an elevated foreground window (UIPI would drop the
-//! replayed Win press there). Ctrl+Alt+Shift+R and the tray menu stay the escapes if the dock stops answering.
+//! Keyboard shortcuts that need a global `WH_KEYBOARD_LL` hook on their own helper thread:
+//!
+//! **Alt+Win opens Lucent search** (`altWinSearch`), whichever key goes down first. The Win press is held back
+//! until it is clear what it is for: released alone, Windows never saw it, and the hook replays a plain Win tap so
+//! Windows' own Start opens (Lucent never takes a bare Windows press away from Windows). Any other key first (Win+E,
+//! Win+Shift+S…), and the held Win press is injected right there, inside the hook, before that key goes on, so every
+//! shortcut still works. Injected events (ours included) are never looked at. When Alt is held with Win instead, the
+//! combination opens search (`set_handler`) and never reaches Windows Start.
+//! Start keeps working whenever the hook is absent or steps aside: setting off, app quit (unhooked at exit, and
+//! Windows drops LL hooks with the process), or an elevated foreground window (UIPI would drop the replayed Win press
+//! there). Ctrl+Alt+Shift+R and the tray menu stay the escapes if the dock stops answering.
 //!
 //! **The hook lives in a helper process** (`lucent.exe --lucent-winkey`, no window, exits with Lucent): Windows
 //! never calls a low-level keyboard hook of the process that owns the foreground window (measured 2026-12-04: with
-//! the dock focused our in-process hook saw no Win press, another process's hook saw it), so the press that should
-//! close the open menu went to Windows Start. The helper posts each toggle to the dock process's `lucent-winkey`
-//! thread, which brings the dock forward and calls the app's press handler (`set_handler`: the Tauri app emits
-//! `winkey:press`, lucent-obsidian toggles its native Start menu).
+//! the dock focused our in-process hook saw no Win press, another process's hook saw it), so a shortcut pressed while
+//! the dock is focused still reaches it. The helper posts each summon to the dock process's `lucent-winkey` thread,
+//! which brings the dock forward and calls the app's handler (`set_handler`: lucent-obsidian opens search on the
+//! screen under the cursor).
 //!
-//! **Native Start already open** (`native_start_open`): the hook never takes the press over while Windows' own Start
-//! (or its search box) is the foreground window, so a second Win press closes it as usual and the Lucent menu never
-//! opens on top of it. That is the case after a press over a fullscreen app (the dock is hidden there, Windows gets
-//! the key and opens Start).
+//! **Native Start already open** (`native_start_open`): the hook never takes a Win press over while Windows' own Start
+//! (or its search box) is the foreground window, so a second Win press closes it as usual. That is the case after a
+//! press over a fullscreen app (the dock is hidden there, Windows gets the key and opens Start).
 
 //!
 //! **Alt+Tab** (`altTab`) uses the same helper. Alt always reaches Windows; only Tab is taken, and while the switcher is
@@ -37,7 +34,7 @@
 //! takes those plain digits (no Shift/Ctrl/Alt) and posts the slot to the dock, which launches the app at that place on
 //! its strip or switches to it (stepping through its windows when it is already in front).
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
@@ -50,7 +47,7 @@ pub enum Verdict {
     Swallow,
     /// First other key while Win is held back: inject the Win press, then let this key through.
     ReplayWin,
-    /// The release of a lone Win press Windows never saw: swallowed, the Lucent menu toggles.
+    /// The release of a lone Win press Windows never saw: swallowed, and Windows' own Start is replayed.
     Toggle,
 }
 
@@ -185,7 +182,7 @@ impl Alt {
 const OWN_INPUT: usize = 0x5747_4C53; // "WGLS"
 /// Unassigned key tapped before the dock takes the foreground (Windows lets the sender of the last input do it).
 const VK_MASK: u16 = 0xE8;
-/// Helper -> the dock process's `lucent-winkey` thread: a lone Win press, toggle the menu.
+/// Helper -> the dock process's `lucent-winkey` thread: Alt+Win, open search.
 const WM_OPEN_SEARCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x31;
 /// Re-register the hook so it is called first again (posted 150 ms after a foreground change).
 const WM_REHOOK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x33;
@@ -203,8 +200,8 @@ const KEYS_ALT: u32 = 2;
 const KEYS_ADMIN: u32 = 4;
 /// Win+1…9/0 takes the dock's app at that slot (Windows' own taskbar is completely hidden).
 const KEYS_WIN_NUM: u32 = 8;
-/// A lone Win press toggles Lucent's menu / search; without it the replayed Win tap opens Windows' Start.
-const KEYS_LONE: u32 = 16;
+/// Alt+Win opens Lucent search.
+const KEYS_WIN_SEARCH: u32 = 16;
 /// Delays between a foreground change and the re-registrations: WebView2 installs its hook as it takes focus,
 /// sometimes a few hundred ms late.
 const REHOOK_DELAYS: [u64; 2] = [150, 600];
@@ -232,7 +229,7 @@ unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, _: HWND, 
 /// Dock process: its `lucent-winkey` thread. Helper: the hook thread.
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 const HOOK_STARTING: u32 = u32::MAX;
-/// Helper: the dock process's thread that toggles the menu.
+/// Helper: the dock process's thread that runs the shortcuts (Alt+Win search, Win+number, Alt+Tab).
 static TARGET_THREAD: AtomicU32 = AtomicU32::new(0);
 /// `WinKey`, lock-free: only the helper's hook thread touches them.
 static WIN_DOWN: AtomicU32 = AtomicU32::new(0);
@@ -240,6 +237,10 @@ static WIN_CHORD: AtomicBool = AtomicBool::new(false);
 /// Helper, hook thread only: the number key taken for Win+number while it is held down (0: none). Its auto-repeat
 /// and release stay swallowed because Windows never saw the press.
 static WIN_NUM_KEY: AtomicU32 = AtomicU32::new(0);
+/// Helper, hook thread only: an Alt key swallowed for Win-first Alt+Win while it is held down (0: none).
+static WIN_ALT_KEY: AtomicU32 = AtomicU32::new(0);
+/// Helper, hook thread only: the Win key of an Alt+Win search being swallowed until its release (0: none).
+static WIN_SEARCH_WIN: AtomicU32 = AtomicU32::new(0);
 static DOCK: AtomicIsize = AtomicIsize::new(0);
 /// Helper: the dock's process, and that this copy runs as administrator (it must not write files: the user's folders are
 /// not safe for it).
@@ -255,24 +256,18 @@ static ALT_DEAD: AtomicBool = AtomicBool::new(false);
 static HELPER_THREAD: AtomicU32 = AtomicU32::new(0);
 type AltHandler = Box<dyn Fn(AltKey) + Send + Sync>;
 static ALT_HANDLER: std::sync::OnceLock<AltHandler> = std::sync::OnceLock::new();
-/// Dock process: what a lone Win press does (gets the press number, answered with `answered`).
-type Handler = Box<dyn Fn(u64) + Send + Sync>;
+/// Dock process: what Alt+Win search does in this process (set once, before `set_enabled`; later calls are ignored).
+type Handler = Box<dyn Fn() + Send + Sync>;
 static HANDLER: std::sync::OnceLock<Handler> = std::sync::OnceLock::new();
 /// Dock process: what Win+number slot 0..9 does (the app at that place on the dock).
 type WinNumHandler = Box<dyn Fn(u8) + Send + Sync>;
 static WIN_NUM_HANDLER: std::sync::OnceLock<WinNumHandler> = std::sync::OnceLock::new();
-/// Dock process: lone Win presses handed to the handler (each carries its number), and the last one answered.
-static PRESSES: AtomicU64 = AtomicU64::new(0);
-static ANSWERED: AtomicU64 = AtomicU64::new(0);
-/// A dock page that has not answered a press after this long is gone (renderer crashed or hung).
-const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 const VK_CONTROL: u16 = 0x11;
-const VK_ESCAPE: u16 = 0x1B;
 const VK_SHIFT: u16 = 0x10;
 const VK_MENU: u16 = 0x12;
 
-/// What a lone Win press does in this process (set once, before `set_enabled`; later calls are ignored).
-pub fn set_handler(handler: impl Fn(u64) + Send + Sync + 'static) {
+/// What Alt+Win search does in this process (set once, before `set_enabled`; later calls are ignored).
+pub fn set_handler(handler: impl Fn() + Send + Sync + 'static) {
     let _ = HANDLER.set(Box::new(handler));
 }
 
@@ -297,16 +292,16 @@ pub fn alt_ack() {
     }
 }
 
-/// Start the helper process for the lone Win key, Alt+Tab and / or Win+number, or stop it (none, or no dock).
+/// Start the helper process for Alt+Win search, Alt+Tab and / or Win+number, or stop it (none, or no dock).
 /// Idempotent, and restarted when the dock window or the keys changed; the helper is killed by the thread that started
-/// it, and exits on its own when Lucent does. `win` = a lone Win press opens Lucent's menu / search; `win_num` =
-/// Win+1…9/0 selects the dock's app slot (Windows' own taskbar is completely hidden).
-pub fn set_enabled(dock: Option<HWND>, win: bool, alt_tab: bool, admin: bool, win_num: bool) {
-    let win_hook = win || win_num;
+/// it, and exits on its own when Lucent does. `win_search` = Alt+Win opens search; `win_num` = Win+1…9/0 selects the
+/// dock's app slot (Windows' own taskbar is completely hidden). A bare Windows press always stays Windows' Start.
+pub fn set_enabled(dock: Option<HWND>, alt_tab: bool, admin: bool, win_num: bool, win_search: bool) {
+    let win_hook = win_num || win_search;
     let keys = if win_hook { KEYS_WIN } else { 0 }
-        | if win { KEYS_LONE } else { 0 }
         | if alt_tab { KEYS_ALT } else { 0 }
-        | if win_num { KEYS_WIN_NUM } else { 0 };
+        | if win_num { KEYS_WIN_NUM } else { 0 }
+        | if win_search { KEYS_WIN_SEARCH } else { 0 };
     let dock = dock.filter(|_| keys != 0);
     let keys = keys | if admin { KEYS_ADMIN } else { 0 };
     if let Some(d) = dock {
@@ -560,7 +555,7 @@ fn alt_tab(vk: u32, pressed: bool, alt: bool) -> bool {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, WM_KEYDOWN, WM_SYSKEYDOWN};
     let keys = KEYS.load(Ordering::SeqCst);
     if code == HC_ACTION as i32 && keys & KEYS_ALT != 0 && WIN_DOWN.load(Ordering::SeqCst) == 0 {
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
@@ -576,6 +571,28 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         let is_win = info.vkCode == VK_LWIN || info.vkCode == VK_RWIN;
         let state = WinKey { down: WIN_DOWN.load(Ordering::SeqCst), chord: WIN_CHORD.load(Ordering::SeqCst) };
         let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        // A Win press consumed by Alt+Win search: its repeats and release stay swallowed (Windows never saw it).
+        if keys & KEYS_WIN_SEARCH != 0 && !injected {
+            let taken = WIN_SEARCH_WIN.load(Ordering::SeqCst);
+            if taken != 0 && is_win && info.vkCode == taken {
+                if !pressed {
+                    WIN_SEARCH_WIN.store(0, Ordering::SeqCst);
+                    WIN_DOWN.store(0, Ordering::SeqCst);
+                    WIN_CHORD.store(false, Ordering::SeqCst);
+                }
+                return LRESULT(1);
+            }
+        }
+        // An Alt key swallowed for Win-first Alt+Win: its repeats and release stay swallowed too.
+        if keys & KEYS_WIN_SEARCH != 0 && !injected {
+            let held_alt = WIN_ALT_KEY.load(Ordering::SeqCst);
+            if held_alt != 0 && info.vkCode == held_alt {
+                if !pressed {
+                    WIN_ALT_KEY.store(0, Ordering::SeqCst);
+                }
+                return LRESULT(1);
+            }
+        }
         // A number key already taken for Win+number: its auto-repeat and release never reach Windows (the press did not).
         if keys & KEYS_WIN_NUM != 0 && !injected {
             let held = WIN_NUM_KEY.load(Ordering::SeqCst);
@@ -589,6 +606,26 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             if is_win && pressed && state.down == 0 {
                 WIN_NUM_KEY.store(0, Ordering::SeqCst);
             }
+        }
+        if keys & KEYS_WIN_SEARCH != 0 && !injected && is_win && pressed && state.down == 0 {
+            WIN_ALT_KEY.store(0, Ordering::SeqCst);
+        }
+        // Win held back, then Alt pressed: Win-first Alt+Win opens search and swallows that Alt.
+        if keys & KEYS_WIN_SEARCH != 0
+            && pressed
+            && !injected
+            && state.down != 0
+            && !state.chord
+            && !is_win
+            && matches!(info.vkCode, 0x12 | 0xA4 | 0xA5)
+            && !held(VK_CONTROL)
+            && !held(VK_SHIFT)
+        {
+            WIN_ALT_KEY.store(info.vkCode, Ordering::SeqCst);
+            WIN_SEARCH_WIN.store(state.down, Ordering::SeqCst);
+            WIN_CHORD.store(true, Ordering::SeqCst);
+            request_search();
+            return LRESULT(1);
         }
         // Win+number while Windows' own taskbar is hidden: plain digits only, so Shift/Ctrl/Alt combinations still
         // reach the shell as before. The dock does the launch / switch in its UI loop.
@@ -604,6 +641,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         // Only a fresh Win press asks whether the hook may take over (the checks open a process handle).
         let fresh = info.flags.0 & LLKHF_INJECTED.0 == 0 && is_win && pressed && state.down == 0;
         let take_over = fresh && can_take_over();
+        // Alt already held, then Win: Alt+Win search. Windows never sees this Win press; the Alt release is masked so
+        // the window behind does not enter its menu bar.
+        let win_search = keys & KEYS_WIN_SEARCH != 0 && fresh && take_over && !held(VK_CONTROL) && !held(VK_SHIFT) && (held(VK_MENU) || info.flags.0 & LLKHF_ALTDOWN.0 != 0);
+        if win_search {
+            WIN_SEARCH_WIN.store(info.vkCode, Ordering::SeqCst);
+            WIN_DOWN.store(info.vkCode, Ordering::SeqCst);
+            WIN_CHORD.store(true, Ordering::SeqCst);
+            send(&[(VK_MASK, 0, false, false), (VK_MASK, 0, true, false)]);
+            request_search();
+            return LRESULT(1);
+        }
         let (next, verdict) = state.event(info.vkCode, pressed, info.flags.0, take_over);
         WIN_DOWN.store(next.down, Ordering::SeqCst);
         WIN_CHORD.store(next.chord, Ordering::SeqCst);
@@ -622,24 +670,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             // event comes back through this hook flagged LLKHF_INJECTED and passes.
             Verdict::ReplayWin => send(&[(state.down as u16, 0, false, true)]),
             Verdict::Toggle => {
-                if keys & KEYS_LONE == 0 {
-                    // The hook is only installed for Win+number (and Alt+Tab): a lone Win press is still Windows' Start.
-                    send(&[(VK_LWIN as u16, 0, false, true), (VK_LWIN as u16, 0, true, true)]);
-                    return LRESULT(1);
-                }
-                // Never block here: a posted message to the dock process, which does the work on a short thread.
-                let tid = TARGET_THREAD.load(Ordering::SeqCst);
-                let open = move || {
-                    let _ = unsafe { PostThreadMessageW(tid, WM_OPEN_SEARCH, WPARAM(0), LPARAM(0)) };
-                };
-                if ADMIN.load(Ordering::SeqCst) {
-                    let _ = std::thread::Builder::new().name("lucent-keys-front".into()).spawn(move || {
-                        let_dock_forward(true);
-                        open();
-                    });
-                } else {
-                    open();
-                }
+                // A lone Win press stays Windows' own Start: replay the tap the hook held back.
+                send(&[(VK_LWIN as u16, 0, false, true), (VK_LWIN as u16, 0, true, true)]);
                 return LRESULT(1);
             }
         }
@@ -647,7 +679,25 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
-/// Administrator helper: give the dock the right to set the foreground window, and for the Start menu put the dock there.
+/// Summon search from the hook thread: non-admin helpers post straight to the dock's `lucent-winkey` thread; the
+/// elevated helper first hands the dock the foreground right (the hook's own input was swallowed, so Windows would
+/// otherwise keep the elevated window in front).
+fn request_search() {
+    let tid = TARGET_THREAD.load(Ordering::SeqCst);
+    let open = move || {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(tid, WM_OPEN_SEARCH, WPARAM(0), LPARAM(0)) };
+    };
+    if ADMIN.load(Ordering::SeqCst) {
+        let _ = std::thread::Builder::new().name("lucent-keys-front".into()).spawn(move || {
+            let_dock_forward(true);
+            open();
+        });
+    } else {
+        open();
+    }
+}
+
+/// Administrator helper: give the dock the right to set the foreground window, and for search put the dock there.
 /// The key being handled must reach Windows first: any later input takes the right back.
 fn let_dock_forward(front: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SetForegroundWindow};
@@ -663,7 +713,7 @@ fn let_dock_forward(front: bool) {
 
 /// Not while Windows' own Start is open (the press closes it), and only when our replayed Win press can reach the
 /// foreground window (UIPI drops input into an elevated one). Over a fullscreen app too: the dock comes forward
-/// over it (lucent-obsidian shows its hidden bar for the menu).
+/// over it (lucent-obsidian shows its hidden bar for search).
 fn can_take_over() -> bool {
     !native_start_open() && foreground_accepts_input()
 }
@@ -757,7 +807,7 @@ fn send(keys: &[(u16, u16, bool, bool)]) {
 }
 
 /// Give `hwnd` the keyboard: an unassigned key tap first (Windows lets the sender of the last input take the
-/// foreground), then SetForegroundWindow. The lone Win key and Alt+Space use it for the dock.
+/// foreground), then SetForegroundWindow. Alt+Win search uses it for the dock.
 pub fn take_foreground(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
     may_take_foreground();
@@ -771,35 +821,15 @@ pub fn may_take_foreground() {
     send(&[(VK_MASK, 0, false, false), (VK_MASK, 0, true, false)]);
 }
 
-/// Off the hook thread, after a lone Win press-and-release that Windows never saw: the dock takes the foreground
-/// and its menu toggles.
+/// Off the hook thread, after Alt+Win: the dock takes the foreground and opens search on the cursor's screen.
 fn open_search() {
     let dock = DOCK.load(Ordering::SeqCst);
     if dock != 0 {
         take_foreground(HWND(dock as *mut core::ffi::c_void));
     }
-    let Some(handler) = HANDLER.get() else { return };
-    let press = PRESSES.fetch_add(1, Ordering::SeqCst) + 1;
-    handler(press);
-    std::thread::sleep(ANSWER_WAIT);
-    if ANSWERED.load(Ordering::SeqCst) < press {
-        // Nothing on screen takes the key (with the taskbar hidden, the PC had no Start at all): Windows gets it back
-        // until the dock asks for it again, and Start opens for this press (Ctrl+Esc, injected, so no hook holds it).
-        super::exit_log("the dock did not answer the Windows key: Start handed back to Windows");
-        start_or_stop(None);
-        send(&[(VK_CONTROL, 0, false, false), (VK_ESCAPE, 0, false, false), (VK_ESCAPE, 0, true, false), (VK_CONTROL, 0, true, false)]);
+    if let Some(handler) = HANDLER.get() {
+        handler();
     }
-}
-
-/// Bug report: helper started, lone Win presses handed to the dock page and the last one it answered. The key state
-/// itself (`WIN_DOWN` / `WIN_CHORD`) lives in the helper process.
-pub fn diagnostics() -> serde_json::Value {
-    serde_json::json!({ "helperRunning": HOOK_THREAD.load(Ordering::SeqCst) != 0, "presses": PRESSES.load(Ordering::SeqCst), "answered": ANSWERED.load(Ordering::SeqCst) })
-}
-
-/// The dock handled press `press` (Tauri: `winkey_ack`).
-pub fn answered(press: u64) {
-    ANSWERED.fetch_max(press, Ordering::SeqCst);
 }
 
 #[cfg(test)]

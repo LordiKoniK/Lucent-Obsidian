@@ -489,7 +489,7 @@ impl Widgets {
         self.menu_open()
     }
 
-    /// Open the Start menu without closing it when it already is (Alt+Space on a bar without a Search widget).
+    /// Open the Start menu without closing it when it already is (Alt+Win on a bar without a Search widget).
     pub fn open_menu(&mut self) -> bool {
         let i = self.menu_index();
         if self.open_index() != Some(i) {
@@ -500,8 +500,8 @@ impl Widgets {
         true
     }
 
-    /// Open the bar's Search widget from outside (Alt+Space, `winKeySearch`), keeping it open when it already is.
-    /// False when the bar has no Search widget.
+    /// Open the bar's Search widget from outside (Alt+Win), keeping it open when it already is. False when the bar
+    /// has no Search widget.
     pub fn open_search(&mut self) -> bool {
         let Some(i) = self.items.iter().position(|it| it.widget == "search") else { return false };
         if self.open_index() != Some(i) {
