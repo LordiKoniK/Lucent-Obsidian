@@ -146,6 +146,8 @@ enum UserEvent {
     PinsDropped(usize, Vec<apps_enum::Pin>),
     /// A lone Windows key press the helper process took (its number, answered through `win_key::answered`).
     WinKey(u64),
+    /// Win+number while Windows' own taskbar is hidden: the dock app slot (0 = first, 9 = tenth).
+    WinNum(u8),
     /// An Alt+Tab key, the windows when it opens the switcher, and when it came.
     AltTab(win_key::AltKey, Option<Vec<switcher::Win>>, Instant),
 }
@@ -1632,10 +1634,12 @@ impl App {
         Ok(())
     }
 
-    /// The keyboard helper for the keys Lucent takes over: the lone Win key (it gives the primary dock the keyboard) and
-    /// Alt+Tab.
+    /// The keyboard helper for the keys Lucent takes over: the lone Win key (it gives the primary dock the keyboard),
+    /// Alt+Tab and, while Windows' own taskbar is hidden, Win+number.
     fn sync_keys(&self) {
-        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, self.settings.alt_tab, self.settings.admin_keys);
+        let win = self.settings.win_key_menu || self.settings.win_key_search;
+        let win_num = self.taskbar.as_ref().is_some_and(|t| t.completely_hidden());
+        win_key::set_enabled(self.bars.first().map(|b| b.hwnd), win, self.settings.alt_tab, self.settings.admin_keys, win_num);
     }
 
     /// Hidden, ready for the next Alt+Tab (a window and its renderer take too long to build on the key press).
@@ -1724,10 +1728,55 @@ impl App {
         self.apply_ambient();
     }
 
+    /// Alt+Space (`searchHotkey`): open search on the dock of the screen under the cursor (the primary dock when the
+    /// cursor's screen has no dock).
+    fn on_search_hotkey(&mut self) {
+        let under = overlay::cursor().map(pinned::monitor_at);
+        let i = under.and_then(|m| self.bars.iter().position(|b| b.monitor_rect == m)).unwrap_or(0);
+        self.open_search_on(i);
+    }
+
+    /// Open search on bar `i` — its Search widget's flyout, or the Start menu's search field when the bar has no
+    /// Search widget — and bring the bar forward for the keyboard.
+    fn open_search_on(&mut self, i: usize) {
+        let Some(bar) = self.bars.get_mut(i) else { return };
+        bar.dock.open_search();
+        // At once, not on the watcher's next poll: a slid-away bar comes back, a bar hidden behind a fullscreen app
+        // shows over it until the search closes (`peek`).
+        bar.auto_hidden = false;
+        bar.dock.set_hidden(false);
+        bar.peek = bar.full;
+        bar.show();
+        bar.sync_hit(i, &self.watch);
+        // Else it still believes the bar slid away, and never hides it again.
+        self.watch.update(i, |d| d.revealed = true);
+        bar.redraw();
+    }
+
+    /// Win+number while Windows' own taskbar is hidden: the app at that slot of the dock (the taskbar shortcut the
+    /// shell can no longer run).
+    fn on_win_num(&mut self, slot: u8, event_loop: &ActiveEventLoop) {
+        let Some(cmd) = self.bars.first_mut().and_then(|b| b.dock.win_num_command(slot as usize)) else { return };
+        // The genie comes out of the icon on the window's own monitor (the dock of that screen).
+        let i = match &cmd {
+            Command::Activate(hwnd) | Command::Focus(hwnd) => {
+                let mon = monitor_rect_of(HWND(*hwnd as isize as *mut core::ffi::c_void));
+                self.bars.iter().position(|b| Some(b.monitor_rect) == mon).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        self.command(i, Some(cmd), event_loop);
+    }
+
     /// A lone Win press toggles Lucent's Start menu (press 1 opens, 2 closes, 3 opens); a lone press never opens
-    /// Windows' own Start (Tauri parity: the second press used to close ours and open native Start).
+    /// Windows' own Start (Tauri parity: the second press used to close ours and open native Start). With
+    /// `winKeySearch` (and not `winKeyMenu`) it opens search instead.
     fn on_win_key(&mut self, press: u64) {
         win_key::answered(press);
+        if self.settings.win_key_search && !self.settings.win_key_menu {
+            self.open_search_on(0);
+            return;
+        }
         let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.widgets.menu_open()).collect();
         if open.is_empty() {
             let Some(bar) = self.bars.first_mut() else { return };
@@ -1831,7 +1880,7 @@ impl App {
         if self.settings_save.is_some() {
             self.save_settings();
         }
-        win_key::set_enabled(None, false, false, false);
+        win_key::set_enabled(None, false, false, false, false);
         self.switcher = None;
         self.island = None;
         self.pinned.clear();
@@ -2923,7 +2972,10 @@ impl App {
                 host.emit("admin:keys", serde_json::json!({ "on": on, "error": r.err() }));
             });
         }
-        if (new.win_key_menu, new.alt_tab) != (old.win_key_menu, old.alt_tab) {
+        if new.search_hotkey != old.search_hotkey {
+            sentinel::set_search_hotkey(new.search_hotkey);
+        }
+        if (new.win_key_menu, new.win_key_search, new.alt_tab) != (old.win_key_menu, old.win_key_search, old.alt_tab) {
             self.sync_keys();
             if !new.alt_tab {
                 self.switcher = None;
@@ -3460,6 +3512,7 @@ impl ApplicationHandler<UserEvent> for App {
                 switcher::note_foreground();
                 self.watch.poke();
             }
+            UserEvent::Shell(shell::Event::SearchHotkey) => self.on_search_hotkey(),
             UserEvent::Watch(e) => self.on_watch(e, event_loop),
             UserEvent::Data(topic, v) if topic == "settings" => {
                 // A widget changed a setting (Focus, prayer bells, the Start picture), already saved. Only the keys
@@ -3619,6 +3672,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::WinKey(press) => self.on_win_key(press),
+            UserEvent::WinNum(slot) => self.on_win_num(slot, event_loop),
             UserEvent::AltTab(key, wins, at) => self.on_alt_tab(event_loop, key, wins, at),
             UserEvent::DragHover(hwnd, at, pinnable) => {
                 let Some(bar) = self.bars.iter_mut().find(|b| b.hwnd.0 as isize == hwnd) else { return };
@@ -4298,6 +4352,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     shell::start_sentinel(proxy.clone());
+    sentinel::set_search_hotkey(settings.search_hotkey);
     let watch = watch::start(proxy.clone());
     let (wake, wake_rx) = mpsc::channel();
     start_apps_thread(proxy.clone(), wake_rx);
@@ -4315,6 +4370,10 @@ fn main() {
     let keys = Mutex::new(proxy.clone());
     win_key::set_handler(move |press| {
         let _ = keys.lock().send_event(UserEvent::WinKey(press));
+    });
+    let nums = Mutex::new(proxy.clone());
+    win_key::set_win_num_handler(move |slot| {
+        let _ = nums.lock().send_event(UserEvent::WinNum(slot));
     });
     switcher::start();
     let keys = Mutex::new(proxy.clone());

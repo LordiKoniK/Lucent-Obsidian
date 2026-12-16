@@ -489,6 +489,29 @@ impl Widgets {
         self.menu_open()
     }
 
+    /// Open the Start menu without closing it when it already is (Alt+Space on a bar without a Search widget).
+    pub fn open_menu(&mut self) -> bool {
+        let i = self.menu_index();
+        if self.open_index() != Some(i) {
+            let mut acts = Vec::new();
+            self.toggle(i, true, &mut acts);
+            self.pending.extend(acts);
+        }
+        true
+    }
+
+    /// Open the bar's Search widget from outside (Alt+Space, `winKeySearch`), keeping it open when it already is.
+    /// False when the bar has no Search widget.
+    pub fn open_search(&mut self) -> bool {
+        let Some(i) = self.items.iter().position(|it| it.widget == "search") else { return false };
+        if self.open_index() != Some(i) {
+            let mut acts = Vec::new();
+            self.toggle(i, true, &mut acts);
+            self.pending.extend(acts);
+        }
+        true
+    }
+
     /// The strip with the dock's app list where `apps` sits in the stored layout.
     pub fn strip(all: &[Item], widgets: &Widgets) -> Vec<StripEntry> {
         let mut k = 0;
@@ -834,6 +857,23 @@ mod tests {
         assert_eq!(got, [("apps", Span::Auto), ("search", Span::Two), ("hidden-tray", Span::Auto)]);
         assert_eq!(layout(None, &[]).len(), DEFAULT_LAYOUT.len());
         assert_eq!(layout(Some("{bad"), &[]).first().map(|i| i.widget.as_str()), Some("apps"));
+    }
+
+    #[test]
+    fn a_hotkey_opens_search_or_the_menu_without_toggling_them_shut() {
+        let mut w = Widgets::new(vec![Item { instance: "s".into(), widget: "search".into(), span: Span::Two }]);
+        let search = w.items.iter().position(|i| i.widget == "search").unwrap();
+        assert!(w.open_search());
+        assert_eq!(w.open_index(), Some(search));
+        assert!(w.wants_focus());
+        assert!(w.open_search(), "a second summon keeps search open");
+        assert_eq!(w.open_index(), Some(search));
+        assert!(w.open_menu() && w.menu_open());
+        assert!(w.open_menu(), "an open menu stays open");
+        // A bar without a Search widget opens its Start menu instead (which carries the search field).
+        let mut bare = Widgets::new(Vec::new());
+        assert!(!bare.open_search());
+        assert!(bare.open_menu() && bare.menu_open());
     }
 
     #[test]

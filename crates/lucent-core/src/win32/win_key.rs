@@ -32,6 +32,10 @@
 //!
 //! **Administrator apps** (`adminKeys`): the same helper, started elevated by `admin_keys`, is called over them too. It
 //! brings the dock forward itself (`let_dock_forward`): the dock's own input is dropped there.
+//!
+//! **Win+number**: while Windows' own taskbar is completely hidden the shell ignores Win+1…9/0. The same hook then
+//! takes those plain digits (no Shift/Ctrl/Alt) and posts the slot to the dock, which launches the app at that place on
+//! its strip or switches to it (stepping through its windows when it is already in front).
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -188,6 +192,8 @@ const WM_REHOOK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x33;
 /// Helper -> the dock process: index in `ALT_KEYS` (WPARAM) and the helper's thread id (LPARAM). Back: answered.
 const WM_ALT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x34;
 const WM_ALT_ACK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x35;
+/// Helper -> the dock process: Win+number slot 0..9 (WPARAM).
+const WM_WIN_NUM: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x36;
 /// Without an answer after this long, Alt+Tab goes to Windows.
 const ALT_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 /// What the helper hooks (`KEYS`).
@@ -195,6 +201,10 @@ const KEYS_WIN: u32 = 1;
 const KEYS_ALT: u32 = 2;
 /// Start the helper as administrator when `admin_keys` is set up.
 const KEYS_ADMIN: u32 = 4;
+/// Win+1…9/0 takes the dock's app at that slot (Windows' own taskbar is completely hidden).
+const KEYS_WIN_NUM: u32 = 8;
+/// A lone Win press toggles Lucent's menu / search; without it the replayed Win tap opens Windows' Start.
+const KEYS_LONE: u32 = 16;
 /// Delays between a foreground change and the re-registrations: WebView2 installs its hook as it takes focus,
 /// sometimes a few hundred ms late.
 const REHOOK_DELAYS: [u64; 2] = [150, 600];
@@ -227,6 +237,9 @@ static TARGET_THREAD: AtomicU32 = AtomicU32::new(0);
 /// `WinKey`, lock-free: only the helper's hook thread touches them.
 static WIN_DOWN: AtomicU32 = AtomicU32::new(0);
 static WIN_CHORD: AtomicBool = AtomicBool::new(false);
+/// Helper, hook thread only: the number key taken for Win+number while it is held down (0: none). Its auto-repeat
+/// and release stay swallowed because Windows never saw the press.
+static WIN_NUM_KEY: AtomicU32 = AtomicU32::new(0);
 static DOCK: AtomicIsize = AtomicIsize::new(0);
 /// Helper: the dock's process, and that this copy runs as administrator (it must not write files: the user's folders are
 /// not safe for it).
@@ -245,6 +258,9 @@ static ALT_HANDLER: std::sync::OnceLock<AltHandler> = std::sync::OnceLock::new()
 /// Dock process: what a lone Win press does (gets the press number, answered with `answered`).
 type Handler = Box<dyn Fn(u64) + Send + Sync>;
 static HANDLER: std::sync::OnceLock<Handler> = std::sync::OnceLock::new();
+/// Dock process: what Win+number slot 0..9 does (the app at that place on the dock).
+type WinNumHandler = Box<dyn Fn(u8) + Send + Sync>;
+static WIN_NUM_HANDLER: std::sync::OnceLock<WinNumHandler> = std::sync::OnceLock::new();
 /// Dock process: lone Win presses handed to the handler (each carries its number), and the last one answered.
 static PRESSES: AtomicU64 = AtomicU64::new(0);
 static ANSWERED: AtomicU64 = AtomicU64::new(0);
@@ -252,10 +268,17 @@ static ANSWERED: AtomicU64 = AtomicU64::new(0);
 const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 const VK_CONTROL: u16 = 0x11;
 const VK_ESCAPE: u16 = 0x1B;
+const VK_SHIFT: u16 = 0x10;
+const VK_MENU: u16 = 0x12;
 
 /// What a lone Win press does in this process (set once, before `set_enabled`; later calls are ignored).
 pub fn set_handler(handler: impl Fn(u64) + Send + Sync + 'static) {
     let _ = HANDLER.set(Box::new(handler));
+}
+
+/// What Win+number (while Windows' own taskbar is completely hidden) does in this process (set once).
+pub fn set_win_num_handler(handler: impl Fn(u8) + Send + Sync + 'static) {
+    let _ = WIN_NUM_HANDLER.set(Box::new(handler));
 }
 
 /// What an Alt+Tab key does (set once): called in order on the `lucent-winkey` thread. The UI loop must then call
@@ -274,11 +297,16 @@ pub fn alt_ack() {
     }
 }
 
-/// Start the helper process for the lone Win key and / or Alt+Tab, or stop it (neither, or no dock). Idempotent, and
-/// restarted when the dock window or the keys changed; the helper is killed by the thread that started it, and exits on
-/// its own when Lucent does.
-pub fn set_enabled(dock: Option<HWND>, win: bool, alt_tab: bool, admin: bool) {
-    let keys = if win { KEYS_WIN } else { 0 } | if alt_tab { KEYS_ALT } else { 0 };
+/// Start the helper process for the lone Win key, Alt+Tab and / or Win+number, or stop it (none, or no dock).
+/// Idempotent, and restarted when the dock window or the keys changed; the helper is killed by the thread that started
+/// it, and exits on its own when Lucent does. `win` = a lone Win press opens Lucent's menu / search; `win_num` =
+/// Win+1…9/0 selects the dock's app slot (Windows' own taskbar is completely hidden).
+pub fn set_enabled(dock: Option<HWND>, win: bool, alt_tab: bool, admin: bool, win_num: bool) {
+    let win_hook = win || win_num;
+    let keys = if win_hook { KEYS_WIN } else { 0 }
+        | if win { KEYS_LONE } else { 0 }
+        | if alt_tab { KEYS_ALT } else { 0 }
+        | if win_num { KEYS_WIN_NUM } else { 0 };
     let dock = dock.filter(|_| keys != 0);
     let keys = keys | if admin { KEYS_ADMIN } else { 0 };
     if let Some(d) = dock {
@@ -331,6 +359,12 @@ fn start_or_stop(dock: Option<HWND>) {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     if msg.message == WM_OPEN_SEARCH {
                         let _ = std::thread::Builder::new().name("lucent-winkey-open".into()).spawn(open_search);
+                        continue;
+                    }
+                    if msg.message == WM_WIN_NUM {
+                        if let Some(h) = WIN_NUM_HANDLER.get() {
+                            h(msg.wParam.0 as u8);
+                        }
                         continue;
                     }
                     if msg.message == WM_ALT {
@@ -462,6 +496,15 @@ fn held(vk: u16) -> bool {
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
 }
 
+/// Win+number slot: the number row 1…9 and 0 map to dock slots 0…9.
+fn win_num_slot(vk: u32) -> Option<u8> {
+    match vk {
+        0x31..=0x39 => Some((vk - 0x31) as u8),
+        0x30 => Some(9),
+        _ => None,
+    }
+}
+
 fn can_take_alt_tab() -> bool {
     use super::dock::{ForegroundInfo, class_name, foreground_info};
     use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
@@ -532,6 +575,32 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_win = info.vkCode == VK_LWIN || info.vkCode == VK_RWIN;
         let state = WinKey { down: WIN_DOWN.load(Ordering::SeqCst), chord: WIN_CHORD.load(Ordering::SeqCst) };
+        let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        // A number key already taken for Win+number: its auto-repeat and release never reach Windows (the press did not).
+        if keys & KEYS_WIN_NUM != 0 && !injected {
+            let held = WIN_NUM_KEY.load(Ordering::SeqCst);
+            if held != 0 && info.vkCode == held {
+                if !pressed {
+                    WIN_NUM_KEY.store(0, Ordering::SeqCst);
+                }
+                return LRESULT(1);
+            }
+            // A stale digit takeover (its release was missed): the next fresh Win press starts clean.
+            if is_win && pressed && state.down == 0 {
+                WIN_NUM_KEY.store(0, Ordering::SeqCst);
+            }
+        }
+        // Win+number while Windows' own taskbar is hidden: plain digits only, so Shift/Ctrl/Alt combinations still
+        // reach the shell as before. The dock does the launch / switch in its UI loop.
+        if keys & KEYS_WIN_NUM != 0 && pressed && !injected && state.down != 0 && !state.chord && !is_win {
+            if let Some(slot) = win_num_slot(info.vkCode).filter(|_| !held(VK_SHIFT) && !held(VK_CONTROL) && !held(VK_MENU)) {
+                WIN_NUM_KEY.store(info.vkCode, Ordering::SeqCst);
+                WIN_CHORD.store(true, Ordering::SeqCst);
+                let tid = TARGET_THREAD.load(Ordering::SeqCst);
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(tid, WM_WIN_NUM, WPARAM(slot as usize), LPARAM(0)) };
+                return LRESULT(1);
+            }
+        }
         // Only a fresh Win press asks whether the hook may take over (the checks open a process handle).
         let fresh = info.flags.0 & LLKHF_INJECTED.0 == 0 && is_win && pressed && state.down == 0;
         let take_over = fresh && can_take_over();
@@ -553,6 +622,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             // event comes back through this hook flagged LLKHF_INJECTED and passes.
             Verdict::ReplayWin => send(&[(state.down as u16, 0, false, true)]),
             Verdict::Toggle => {
+                if keys & KEYS_LONE == 0 {
+                    // The hook is only installed for Win+number (and Alt+Tab): a lone Win press is still Windows' Start.
+                    send(&[(VK_LWIN as u16, 0, false, true), (VK_LWIN as u16, 0, true, true)]);
+                    return LRESULT(1);
+                }
                 // Never block here: a posted message to the dock process, which does the work on a short thread.
                 let tid = TARGET_THREAD.load(Ordering::SeqCst);
                 let open = move || {
@@ -851,6 +925,13 @@ mod tests {
         assert!(is_start_host(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"));
         assert!(is_start_host("SearchHost.exe") && is_start_host("searchapp.exe"));
         assert!(!is_start_host(r"C:\Windows\explorer.exe") && !is_start_host("lucent-obsidian.exe") && !is_start_host(""));
+    }
+
+    #[test]
+    fn win_number_keys_map_to_the_dock_slots() {
+        assert_eq!((0x31..=0x39).map(win_num_slot).collect::<Vec<_>>(), (0..9).map(Some).collect::<Vec<_>>());
+        assert_eq!(win_num_slot(0x30), Some(9), "Win+0 is the tenth slot");
+        assert_eq!((win_num_slot(E), win_num_slot(0x60), win_num_slot(0x70)), (None, None, None));
     }
 
     #[test]

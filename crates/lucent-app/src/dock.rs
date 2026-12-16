@@ -2560,6 +2560,38 @@ impl Dock {
         self.widgets.toggle_menu()
     }
 
+    /// Alt+Space / `winKeySearch`: open the bar's Search widget (its flyout takes the keyboard), or the Start menu,
+    /// which carries its own search field, when the bar has no Search widget.
+    pub fn open_search(&mut self) -> bool {
+        self.close_preview();
+        self.menu = None;
+        if self.widgets.open_search() {
+            return true;
+        }
+        self.widgets.open_menu()
+    }
+
+    /// Win+number while Windows' own taskbar is hidden: the app at that slot on the dock. Closed app: launch it;
+    /// open app: switch to it; app already in front: step through its windows. None when the slot is empty.
+    pub fn win_num_command(&mut self, index: usize) -> Option<Command> {
+        let app = self.apps.get(index)?;
+        let cmd = if app.windows.is_empty() {
+            app.launch_path.clone().map(Command::Launch)
+        } else if let Some(k) = app.windows.iter().position(|w| w.is_active) {
+            if app.windows.len() > 1 {
+                Some(Command::Activate(app.windows[(k + 1) % app.windows.len()].hwnd))
+            } else {
+                Some(Command::Focus(app.windows[k].hwnd))
+            }
+        } else {
+            let w = app.windows.iter().find(|w| !w.is_minimized).unwrap_or(&app.windows[0]);
+            Some(Command::Activate(w.hwnd))
+        }?;
+        // The shortcut replaces any popup the bar was showing (Start menu, flyout, preview card).
+        self.dismiss();
+        Some(cmd)
+    }
+
     /// Escape, or a click in another window.
     pub fn dismiss(&mut self) -> bool {
         self.press = None;
@@ -3057,6 +3089,20 @@ mod tests {
         d.pointer_move(p);
         d.pointer_down(b, p);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    #[test]
+    fn win_number_maps_to_the_launch_switch_and_cycle_actions() {
+        let mut d = dock(Lang::En);
+        assert_eq!(d.win_num_command(0), Some(Command::Launch("a.lnk".into())));
+        // The only window is active: focus it (so an open Lucent menu yields) without minimizing it.
+        assert_eq!(d.win_num_command(1), Some(Command::Focus(7)));
+        // Two windows, none active: the minimized first one is skipped for the visible second.
+        assert_eq!(d.win_num_command(2), Some(Command::Activate(9)));
+        // Once a window of the group has focus, the next Win+number steps to the other window.
+        d.apps[2].windows[1].is_active = true;
+        assert_eq!(d.win_num_command(2), Some(Command::Activate(8)));
+        assert_eq!(d.win_num_command(9), None, "an empty slot does nothing");
     }
 
     #[test]

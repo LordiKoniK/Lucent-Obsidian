@@ -28,6 +28,8 @@ pub enum Event {
     Foreground,
     /// The PC woke from sleep: the bars are made again.
     Resumed,
+    /// Alt+Space (`searchHotkey`): open search on the screen under the cursor.
+    SearchHotkey,
 }
 
 /// `lucent-obsidian --lucent-guardian <pid>`: the guardian copy of this exe (started by `guardian::spawn`). Runs it and
@@ -154,6 +156,7 @@ pub fn start_sentinel<E: From<Event> + 'static + Send + std::fmt::Debug>(proxy: 
                 Event::Quit
             }
             SentinelEvent::TaskbarRecreated => Event::TaskbarRecreated,
+            SentinelEvent::SearchHotkey => Event::SearchHotkey,
             SentinelEvent::ForegroundChanged(_) => Event::Foreground,
             SentinelEvent::Resumed => {
                 exit_log("lucent-obsidian: woke from sleep");
@@ -213,6 +216,12 @@ impl TaskbarGuard {
     /// True while the Windows taskbar is out of the way (the docks then use the whole monitor).
     pub fn hides(&self) -> bool {
         self.applied && self.mode != TaskbarMode::Native
+    }
+
+    /// Windows' own taskbar is completely hidden (not auto-hidden or kept): Win+number cannot reach the shell and
+    /// the dock serves it instead.
+    pub fn completely_hidden(&self) -> bool {
+        self.applied && self.mode == TaskbarMode::CompletelyHidden
     }
 
     /// « Réserver l'espace »: one band per dock, `logical` px tall at the bottom of each monitor (none = give it back).
