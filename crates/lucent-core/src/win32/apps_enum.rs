@@ -30,11 +30,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GCLP_HICON, GW_OWNER,
-    GWL_EXSTYLE, GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW,
+    GWL_EXSTYLE, GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICONINFO, IsIconic,
-    IsWindowVisible, SMTO_ABORTIFHUNG, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWNORMAL, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, SwitchToThisWindow, WM_GETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    IsWindowVisible, SMTO_ABORTIFHUNG, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowPlacement, ShowWindow, SwitchToThisWindow, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_GETICON, WPF_RESTORETOMAXIMIZED,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -1170,13 +1170,67 @@ pub fn minimize_window(hwnd: HWND) {
     }
 }
 
-/// Restore any window. On an elevated window `ShowWindow` is access-denied; `SwitchToThisWindow`
-/// (the Alt+Tab path) is allowed and restores it.
+/// The placement that restores a minimized window: its saved rectangle and its normal / maximized state, never the
+/// minimized state it was read in. Used when a restore lands on another monitor.
+fn restore_placement(mut wp: WINDOWPLACEMENT) -> WINDOWPLACEMENT {
+    let maximized = wp.flags.contains(WPF_RESTORETOMAXIMIZED);
+    wp.flags = WINDOWPLACEMENT_FLAGS(0);
+    wp.showCmd = if maximized { SW_SHOWMAXIMIZED.0 as u32 } else { SW_SHOWNORMAL.0 as u32 };
+    wp
+}
+
+/// Restore any window to the monitor it was minimized on. Windows restores a minimized fullscreen-exclusive game onto
+/// the monitor that owns the click when the restore comes from another screen's dock; `SetWindowPlacement` keeps the
+/// saved restore rectangle instead. On an elevated window `ShowWindow` is access-denied and `SetWindowPlacement`
+/// fails under UIPI; `SwitchToThisWindow` (the Alt+Tab path) is allowed and restores it.
 pub fn restore_window(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    };
+    let monitor_of = |from_window: bool, wp: &WINDOWPLACEMENT| -> HMONITOR {
+        // Window and rect monitor handles are compared by identity; the window API takes the live window while the
+        // saved placement names the monitor the window was minimized on.
+        unsafe { if from_window { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } else { MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST) } }
+    };
+    // A full-monitor restore rectangle is a fullscreen (exclusive or borderless) window, not a snapped / maximized one:
+    // those save their normal window rectangle in rcNormalPosition, never the monitor rectangle.
+    let covers_monitor = |wp: &WINDOWPLACEMENT, home: HMONITOR| -> bool {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let r = wp.rcNormalPosition;
+        let known = unsafe { GetMonitorInfoW(home, &mut info).as_bool() };
+        known
+            && r.left <= info.rcMonitor.left
+            && r.top <= info.rcMonitor.top
+            && r.right >= info.rcMonitor.right
+            && r.bottom >= info.rcMonitor.bottom
+    };
     unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        if IsIconic(hwnd).as_bool() {
-            SwitchToThisWindow(hwnd, true);
+        if !IsIconic(hwnd).as_bool() {
+            // Already restored (the unseen snapshot pass): SW_RESTORE would unmaximize a visible maximized window.
+            return;
+        }
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let placed = GetWindowPlacement(hwnd, &mut wp).is_ok();
+        let home = placed.then(|| monitor_of(false, &wp));
+        let mut restored = false;
+        // ShowWindow restores a minimized fullscreen game onto the monitor that owns the dock click. Put a
+        // full-monitor window back at its saved placement first, so its restore messages already come from the right
+        // monitor and an exclusive-fullscreen mode reacquires there.
+        if let Some(home) = home {
+            if covers_monitor(&wp, home) {
+                restored = SetWindowPlacement(hwnd, &restore_placement(wp)).is_ok() && !IsIconic(hwnd).as_bool();
+            }
+        }
+        if !restored {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                SwitchToThisWindow(hwnd, true);
+            }
+        }
+        // Windows (or the game itself) may still have landed the restore on another monitor; put it back on its own
+        // monitor before the caller hands it the focus.
+        if placed && !IsIconic(hwnd).as_bool() && home.is_some() && Some(monitor_of(true, &wp)) != home {
+            let _ = SetWindowPlacement(hwnd, &restore_placement(wp));
         }
     }
 }
@@ -1682,6 +1736,27 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_keeps_the_saved_rectangle_and_maximized_state() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINIMIZED;
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: SW_SHOWMINIMIZED.0 as u32,
+            rcNormalPosition: RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
+            ..Default::default()
+        };
+        let normal = restore_placement(wp);
+        assert_eq!(normal.showCmd, SW_SHOWNORMAL.0 as u32);
+        assert_eq!(normal.flags.0, 0);
+        assert_eq!(normal.rcNormalPosition, wp.rcNormalPosition);
+        wp.flags = WPF_RESTORETOMAXIMIZED;
+        let maximized = restore_placement(wp);
+        assert_eq!(maximized.showCmd, SW_SHOWMAXIMIZED.0 as u32);
+        assert_eq!(maximized.flags.0, 0);
+        assert_eq!(maximized.rcNormalPosition, wp.rcNormalPosition);
+    }
 
     #[test]
     fn explorer_pins_accept_only_launchers_and_folders() {
