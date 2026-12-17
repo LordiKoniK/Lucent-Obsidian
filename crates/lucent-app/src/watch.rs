@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use lucent_core::storage::settings::Settings;
 use lucent_core::win32::dock::{
     AUTO_HIDE_IDLE_POLL, AUTO_HIDE_MARGIN, AUTO_HIDE_POLL, AutoHide, AutoHideEffect, AutoHideSample, DockEdge, EdgeDwell, ForegroundInfo, SHELL_CLASSES, StaleHold, at_reveal_edge,
     d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for,
@@ -82,9 +83,32 @@ struct State {
     edge: Option<DockEdge>,
     /// « Seulement sur le bureau »: an app window in front slides the dock away like auto-hide.
     desktop_only: bool,
-    /// Over a fullscreen app, the cursor resting at the docked edge brings the dock back until it leaves.
+    /// `fullscreen_dwell_reveal`: over a non-game fullscreen app, a still cursor at the docked edge brings the dock
+    /// back until it leaves. Never implied by `keep_other_screens`.
     fullscreen_reveal: bool,
     keep_others: bool,
+}
+
+/// The watcher rules for the app's settings. `keep_others` only keeps the other screens' docks; it never turns on
+/// the fullscreen edge reveal (the `fullscreen_dwell_reveal` setting owns that).
+pub fn rules_for(s: &Settings, keep_others: bool) -> Rules {
+    Rules {
+        auto_hide: s.auto_hide_dock,
+        hide_on_fullscreen: s.hide_on_fullscreen,
+        hide_on_maximized: s.hide_on_maximized,
+        game_mode: s.game_mode,
+        edge: DockEdge::parse(&s.position),
+        desktop_only: s.desktop_only,
+        fullscreen_reveal: s.fullscreen_dwell_reveal,
+        keep_others,
+    }
+}
+
+/// Whether the edge dwell may reveal a dock hidden by a fullscreen app / game / maximized window. A game in front
+/// never reveals it (aiming low in a game used to bring the bar up, #73); once hidden, other fullscreen apps only
+/// come back when the explicit `fullscreen_dwell_reveal` setting is on.
+pub fn edge_reveal_allowed(fullscreen_reveal: bool, game_in_front: bool) -> bool {
+    fullscreen_reveal && !game_in_front
 }
 
 /// What `set_docks` needs besides the docks.
@@ -208,8 +232,10 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
         // Genie lock: the dock stays put while a window pours into it or back out (its icon is the target).
         let genie = lucent_core::win32::genie::busy();
         let mut fast = false;
+        // A game in front (used by « Mode jeu » and to keep edge reveal off over games, even when that mode is off).
+        let game_front = fg.as_ref().is_some_and(|f| f.game && !f.own_process);
         // « Mode jeu »: a game in front steps every dock back, on every screen, even in a window.
-        let gaming = game_mode && fg.as_ref().is_some_and(|f| f.game && !f.own_process);
+        let gaming = game_mode && game_front;
         if gaming != was_gaming {
             was_gaming = gaming;
             if !send(Event::Game(gaming)) {
@@ -233,12 +259,11 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             } else {
                 st.cover = 0;
             }
-            // Over a fullscreen app: a still cursor at the docked edge (no button down) shows the dock until the cursor
-            // leaves it, then it hides again. Always in « Mode jeu »: with the Windows taskbar hidden too, a game in a
-            // window otherwise left no taskbar at all (reported: « gamemode hides my taskbar and i cant get it back »). Not
-            // over a fullscreen game: aiming low brought the bar up mid-game (#73).
-            // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game).
-            if full && reveal {
+            // Over a non-game fullscreen app with `fullscreen_dwell_reveal` on: a still cursor at the docked edge (no
+            // button down) shows the dock until the cursor leaves it, then it hides again. Never over a game: aiming
+            // low in a fullscreen game brought the bar up mid-game (#73), and « Mode jeu » + auto-hide otherwise let a
+            // look-down reach the edge and reveal it.
+            if full && edge_reveal_allowed(reveal, game_front) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
@@ -350,6 +375,19 @@ mod tests {
             assert!(!dock.touches_reveal_edge(outside_span, edge), "{edge:?}");
             assert!(!dock.touches_reveal_edge(POINT { x: 1919, y: 300 }, edge), "{edge:?}");
         }
+    }
+
+    #[test]
+    fn fullscreen_edge_reveal_follows_its_own_setting_and_never_fires_over_games() {
+        let s = Settings { keep_other_screens: true, dock_all_monitors: true, hide_on_fullscreen: true, game_mode: true, fullscreen_dwell_reveal: false, ..Settings::default() };
+        let r = rules_for(&s, true);
+        assert!(r.keep_others, "other screens' docks stay visible");
+        assert!(!r.fullscreen_reveal, "keep_other_screens does not enable edge reveal over the covered screen");
+        assert!(!edge_reveal_allowed(r.fullscreen_reveal, false));
+        assert!(!edge_reveal_allowed(true, true), "a game in front never edge-reveals the hidden dock");
+        assert!(edge_reveal_allowed(true, false), "fullscreen_dwell_reveal allows a non-game fullscreen peek");
+        let r = rules_for(&Settings { fullscreen_dwell_reveal: true, ..s.clone() }, true);
+        assert!(r.fullscreen_reveal);
     }
 
     #[test]
