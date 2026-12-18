@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GCLP_HICON, GW_OWNER,
     GWL_EXSTYLE, GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICONINFO, IsIconic,
-    IsWindowVisible, SMTO_ABORTIFHUNG, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SendMessageTimeoutW,
+    IsWindowVisible, SMTO_ABORTIFHUNG, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowPlacement, ShowWindow, SwitchToThisWindow, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_GETICON, WPF_RESTORETOMAXIMIZED,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -1179,30 +1179,19 @@ fn restore_placement(mut wp: WINDOWPLACEMENT) -> WINDOWPLACEMENT {
     wp
 }
 
-/// Restore any window to the monitor it was minimized on. Windows restores a minimized fullscreen-exclusive game onto
-/// the monitor that owns the click when the restore comes from another screen's dock; `SetWindowPlacement` keeps the
-/// saved restore rectangle instead. On an elevated window `ShowWindow` is access-denied and `SetWindowPlacement`
-/// fails under UIPI; `SwitchToThisWindow` (the Alt+Tab path) is allowed and restores it.
+/// Restore any window to the monitor it was minimized on, without activating it (the caller focuses it next).
+/// A minimized exclusive-fullscreen game (Unreal: Rocket League) binds its DXGI fullscreen output the moment it is
+/// restored, while its rectangle is still the minimized `(-32000, -32000)`: `MonitorFromWindow` then picks the
+/// nearest monitor to that corner (the secondary screen) even though the window is restored to the primary one.
+/// Showing it without activation lets it settle on its saved rectangle first, so the caller's focus rebinds the
+/// fullscreen output on the right monitor. On an elevated window `ShowWindow` is access-denied and
+/// `SwitchToThisWindow` (the Alt+Tab path) is allowed and restores it.
 pub fn restore_window(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
-    };
+    use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromRect, MonitorFromWindow};
     let monitor_of = |from_window: bool, wp: &WINDOWPLACEMENT| -> HMONITOR {
         // Window and rect monitor handles are compared by identity; the window API takes the live window while the
         // saved placement names the monitor the window was minimized on.
         unsafe { if from_window { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } else { MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST) } }
-    };
-    // A full-monitor restore rectangle is a fullscreen (exclusive or borderless) window, not a snapped / maximized one:
-    // those save their normal window rectangle in rcNormalPosition, never the monitor rectangle.
-    let covers_monitor = |wp: &WINDOWPLACEMENT, home: HMONITOR| -> bool {
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let r = wp.rcNormalPosition;
-        let known = unsafe { GetMonitorInfoW(home, &mut info).as_bool() };
-        known
-            && r.left <= info.rcMonitor.left
-            && r.top <= info.rcMonitor.top
-            && r.right >= info.rcMonitor.right
-            && r.bottom >= info.rcMonitor.bottom
     };
     unsafe {
         if !IsIconic(hwnd).as_bool() {
@@ -1212,25 +1201,26 @@ pub fn restore_window(hwnd: HWND) {
         let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let placed = GetWindowPlacement(hwnd, &mut wp).is_ok();
         let home = placed.then(|| monitor_of(false, &wp));
-        let mut restored = false;
-        // ShowWindow restores a minimized fullscreen game onto the monitor that owns the dock click. Put a
-        // full-monitor window back at its saved placement first, so its restore messages already come from the right
-        // monitor and an exclusive-fullscreen mode reacquires there.
-        if let Some(home) = home {
-            if covers_monitor(&wp, home) {
-                restored = SetWindowPlacement(hwnd, &restore_placement(wp)).is_ok() && !IsIconic(hwnd).as_bool();
-            }
-        }
-        if !restored {
+        // Restore without giving it the focus yet, then wait for the placement to reach the saved monitor before the
+        // caller activates it. Most windows settle immediately; a minimized fullscreen game takes a few frames.
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if IsIconic(hwnd).as_bool() {
+            // Refused (an elevated window under UIPI) or not restored by this path: use the activating restore.
             let _ = ShowWindow(hwnd, SW_RESTORE);
             if IsIconic(hwnd).as_bool() {
                 SwitchToThisWindow(hwnd, true);
             }
+            return;
         }
-        // Windows (or the game itself) may still have landed the restore on another monitor; put it back on its own
-        // monitor before the caller hands it the focus.
-        if placed && !IsIconic(hwnd).as_bool() && home.is_some() && Some(monitor_of(true, &wp)) != home {
-            let _ = SetWindowPlacement(hwnd, &restore_placement(wp));
+        if let Some(home) = home {
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while monitor_of(true, &wp) != home && !IsIconic(hwnd).as_bool() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !IsIconic(hwnd).as_bool() && monitor_of(true, &wp) != home {
+                // Still not on its screen after the settle delay: apply the saved placement; focus follows.
+                let _ = SetWindowPlacement(hwnd, &restore_placement(wp));
+            }
         }
     }
 }
@@ -1626,7 +1616,7 @@ fn surface_existing(exe: &str) -> bool {
     };
     unsafe {
         if IsIconic(window.hwnd).as_bool() {
-            let _ = ShowWindow(window.hwnd, SW_RESTORE);
+            restore_window(window.hwnd);
             if IsIconic(window.hwnd).as_bool() {
                 return false;
             }

@@ -15,9 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, ReleaseDC, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsHungAppWindow, IsIconic, SW_RESTORE, ShowWindow,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow, IsIconic};
 
 use super::apps_enum;
 
@@ -162,11 +160,7 @@ pub fn focus(hwnd: i64) -> Result<(), String> {
         return Err("window is not an open app window".into());
     }
     let h = hwnd_of(hwnd);
-    unsafe {
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
-    }
+    apps_enum::restore_window(h);
     apps_enum::focus(h);
     Ok(())
 }
