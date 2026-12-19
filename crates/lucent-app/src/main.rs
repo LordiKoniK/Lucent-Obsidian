@@ -3837,9 +3837,12 @@ impl ApplicationHandler<UserEvent> for App {
                 // Windows (a DPI change, a size clamp, another program) gave the window another size than the one placed:
                 // draw for the real one. Drawing for the planned size stretched the bar into the window (squashed icons).
                 let r = bar.window_rect;
-                if size.width > 0 && size.height > 0 && (size.width as i32, size.height as i32) != (r.right - r.left, r.bottom - r.top) {
+                if size.width > 0 && size.height > 0 {
                     // `window_rect` stays the planned one: the next placement asks for it again.
                     bar.shared.set_window(RECT { left: r.left, top: r.top, right: r.left + size.width as i32, bottom: r.top + size.height as i32 });
+                    // Even when the size is the planned one again: a fresh winit window first reports Windows' default
+                    // 1440x789 before our requested size arrives. Skipping that second event left the dock laid out for
+                    // 1440x789 inside a 1920x292 window (pill and icons below the screen).
                     bar.dock.set_window(size.width as f32 / bar.scale as f32, size.height as f32 / bar.scale as f32);
                 }
                 bar.force();
